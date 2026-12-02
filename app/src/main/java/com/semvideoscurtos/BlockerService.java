@@ -4,6 +4,12 @@ import android.accessibilityservice.AccessibilityService;
 import android.content.Intent;
 import android.content.SharedPreferences;
 import android.content.pm.ResolveInfo;
+import android.content.res.Configuration;
+import android.graphics.Color;
+import android.graphics.PixelFormat;
+import android.view.Gravity;
+import android.view.View;
+import android.view.WindowManager;
 import android.graphics.Rect;
 import android.os.Build;
 import android.os.Handler;
@@ -15,6 +21,7 @@ import android.view.inputmethod.InputMethodInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.Toast;
 
+import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
@@ -75,6 +82,14 @@ public class BlockerService extends AccessibilityService {
         URL_BARS.put("com.mi.globalbrowser", new String[]{"com.mi.globalbrowser:id/url"});
     }
 
+    // Botões da barra inferior que serão cobertos
+    private static final Map<String, String> TAB_LABELS = new HashMap<>();
+    static {
+        TAB_LABELS.put("com.google.android.youtube", "Shorts");
+        TAB_LABELS.put("com.instagram.android", "Reels");
+        TAB_LABELS.put("com.instagram.lite", "Reels");
+    }
+
     private static final Pattern SHORT_URL = Pattern.compile(
             "(?:youtube\\.com/shorts/|instagram\\.com/reels?/|tiktok\\.com/@[^/\\s]+/(?:video|photo)/)([A-Za-z0-9_-]+)");
     private static final Pattern FEED_URL = Pattern.compile(
@@ -105,9 +120,14 @@ public class BlockerService extends AccessibilityService {
     private long lastToast = 0;
     private boolean checkScheduled = false;
 
+    private WindowManager wm;
+    private final List<View> covers = new ArrayList<>();
+    private final List<Rect> coverRects = new ArrayList<>();
+
     @Override
     protected void onServiceConnected() {
         super.onServiceConnected();
+        wm = (WindowManager) getSystemService(WINDOW_SERVICE);
         refreshSystemPackages();
     }
 
@@ -141,6 +161,7 @@ public class BlockerService extends AccessibilityService {
             enteredPkgAt = now;
             resetShort();
             browserAllowedId = null;
+            if (!TAB_LABELS.containsKey(pkg)) removeCovers();
             if (FEED_APPS.contains(pkg)) onFeedAppOpened();
         }
 
@@ -179,6 +200,9 @@ public class BlockerService extends AccessibilityService {
         if (root == null || root.getPackageName() == null) return;
         String pkg = root.getPackageName().toString();
         if (!pkg.equals(currentPkg)) return;
+
+        String label = TAB_LABELS.get(pkg);
+        if (label != null) updateCovers(root, label, pkg);
 
         String[] ids = IN_APP_SHORTS.get(pkg);
         if (ids != null) {
@@ -305,6 +329,77 @@ public class BlockerService extends AccessibilityService {
             lastToast = now;
             Toast.makeText(this, message, Toast.LENGTH_SHORT).show();
         }
+    }
+
+    // ---------- Cobrir o botão de Reels / Shorts ----------
+
+    private void updateCovers(AccessibilityNodeInfo root, String label, String pkg) {
+        int screenH = getResources().getDisplayMetrics().heightPixels;
+        int screenW = getResources().getDisplayMetrics().widthPixels;
+        List<Rect> found = new ArrayList<>();
+        List<AccessibilityNodeInfo> nodes = root.findAccessibilityNodeInfosByText(label);
+        if (nodes != null) {
+            for (AccessibilityNodeInfo n : nodes) {
+                if (!n.isVisibleToUser() || !matchesLabel(n, label)) continue;
+                AccessibilityNodeInfo target = n;
+                // usa o item clicável inteiro da barra (ícone + texto)
+                for (int i = 0; i < 3 && target != null && !target.isClickable(); i++) target = target.getParent();
+                if (target == null) target = n;
+                Rect r = new Rect();
+                target.getBoundsInScreen(r);
+                boolean inBottomBar = r.top > screenH * 0.8f && r.height() < screenH * 0.15f && r.width() < screenW * 0.4f;
+                if (inBottomBar && !r.isEmpty()) found.add(r);
+            }
+        }
+        if (found.equals(coverRects)) return;
+        removeCovers();
+        if (wm == null) return;
+        boolean dark = (getResources().getConfiguration().uiMode & Configuration.UI_MODE_NIGHT_MASK)
+                == Configuration.UI_MODE_NIGHT_YES;
+        int color = dark ? (pkg.startsWith("com.google") ? Color.rgb(15, 15, 15) : Color.BLACK) : Color.WHITE;
+        for (Rect r : found) {
+            View v = new View(this);
+            v.setBackgroundColor(color);
+            v.setOnTouchListener((view, ev) -> true); // engole o toque
+            WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                    r.width(), r.height(),
+                    WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                    WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN
+                            | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                    PixelFormat.OPAQUE);
+            lp.gravity = Gravity.TOP | Gravity.START;
+            lp.x = r.left;
+            lp.y = r.top;
+            try {
+                wm.addView(v, lp);
+                covers.add(v);
+                coverRects.add(r);
+            } catch (Exception ignoredEx) { }
+        }
+    }
+
+    private boolean matchesLabel(AccessibilityNodeInfo n, String label) {
+        CharSequence d = n.getContentDescription();
+        CharSequence t = n.getText();
+        return (d != null && d.toString().trim().equalsIgnoreCase(label))
+                || (t != null && t.toString().trim().equalsIgnoreCase(label));
+    }
+
+    private void removeCovers() {
+        if (wm != null) {
+            for (View v : covers) {
+                try { wm.removeViewImmediate(v); } catch (Exception ignoredEx) { }
+            }
+        }
+        covers.clear();
+        coverRects.clear();
+    }
+
+    @Override
+    public void onDestroy() {
+        removeCovers();
+        super.onDestroy();
     }
 
     // ---------- Utilitários de nós ----------
