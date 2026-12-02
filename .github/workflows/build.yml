@@ -4,6 +4,9 @@ on:
   push:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -17,7 +20,14 @@ jobs:
         run: |
           chmod +x gradlew
           ./gradlew assembleDebug --no-daemon
+          cp app/build/outputs/apk/debug/app-debug.apk SemVideosCurtos.apk
       - uses: actions/upload-artifact@v4
         with:
           name: SemVideosCurtos-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: SemVideosCurtos.apk
+      - name: Publicar para download
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete latest --yes --cleanup-tag || true
+          gh release create latest SemVideosCurtos.apk --title "Sem Vídeos Curtos (última versão)" --notes "Baixe o arquivo SemVideosCurtos.apk no celular e instale."
